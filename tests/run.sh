@@ -83,6 +83,39 @@ has "a response of another organization in the same desktop log doesn't count" "
 unset CLAUDE_CODE_ORGANIZATION_UUID
 has "without this session's organization the desktop logs aren't read" "$(arm)" "No usage reading yet"
 
+# --- progressive tail scan & stale-log rejection
+
+setup
+export CLAUDE_CODE_ORGANIZATION_UUID=org-d
+desk_log sdk-old.txt org-d 0.52 $((NOW - 500000)) 0.71 $((NOW - 400000))
+sleep 0.2
+desk_log sdk-new.txt org-d 0.91 $((NOW + 3600)) 0.51 $((NOW + 86400))
+# Append >200 KB of count_tokens responses (org-id present, no rate-limit headers) to push headers past 128 KB
+{
+  p='2026-11-29T11:57:37.472Z Non-JSON stdout:'
+  pad='xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+  for _ in $(seq 1 600); do
+    printf '%s\n' "$p [log_ct] response start {" "$p   url: \"https://api.anthropic.com/v1/messages/count_tokens?beta=true\"," \
+      "$p     \"anthropic-organization-id\": \"org-d\"," "$p     \"x-pad\": \"$pad$pad$pad\"," "$p }"
+  done
+} >> "$T/debug/sdk-new.txt"
+has "desktop count_tokens burst (>128 KB) widens tail instead of falling back to stale sdk log" "$(arm)" "Usage now: 5h 91% ($(hm $((NOW + 3600)))), 7d 51% ("
+
+setup
+export CLAUDE_CODE_ORGANIZATION_UUID=org-d
+desk_log sdk-stale.txt org-d 0.52 $((NOW - 500000)) 0.71 $((NOW - 400000))
+sleep 0.2
+printf '2026-11-29T11:57:37Z Non-JSON stdout: [log_ct] response start {\n  "anthropic-organization-id": "org-d",\n}\n' > "$T/debug/sdk-cur.txt"
+has "all-expired old sdk log is ignored instead of faking 5h 0%, 7d 0%" "$(ANTHROPIC_LOG=debug DEBUG_SDK=1 DEBUG_CLAUDE_AGENT_SDK=1 arm)" "No usage reading yet: waiting for this session's first response"
+desk_log sdk-cur.txt org-d 0.52 $((NOW - 10)) 0.71 $((NOW - 10))
+has "freshly reset windows (within TTL) still report 0%" "$(arm)" "Usage now: 5h 0%, 7d 0%."
+unset CLAUDE_CODE_ORGANIZATION_UUID
+
+setup
+cli_log 0.44 $((NOW + 3600)) 0.62 $((NOW + 86400))
+printf '2026-11-29T11:57:37Z [DEBUG] %0200000d\n' 0 >> "$T/debug/s1.txt"
+has "terminal log widens past 128 KB of trailing debug noise" "$(arm)" "Usage now: 5h 44% ($(hm $((NOW + 3600)))), 7d 62% ("
+
 # --- arming
 
 setup
@@ -197,6 +230,30 @@ arm beat=1 > /dev/null
 stop_bg; wait $PID; CODE=$?
 is "at a mark but never told (an idle session): heartbeats as after any stop, no wake-up" "$CODE:$(cat "$T/stop.err"):$(field 7)" "2:$BEAT_NOTE:0"
 
+setup
+cli_log 0.88 $((NOW + 8))
+arm beat=1 > /dev/null
+post
+rm -f "$T/debug/s1.txt"
+stop_bg; wait $PID; CODE=$?
+is "told to stop at a mark, then log disappears: Stop still wakes after the reset from NOTICED" "$CODE:$(cat "$T/stop.err")" "2:$RESET_NOTE"
+
+setup
+cli_log 0.88 $((NOW + 8))
+arm > /dev/null
+post
+has "re-arming a paused session after reload keeps the active pause" "$(arm beat=1)" "Pause still active: will wake at $(hm $((NOW + 9)))."
+stop_bg; wait $PID; CODE=$?
+is "re-armed paused session still wakes after the reset" "$CODE:$(cat "$T/stop.err")" "2:$RESET_NOTE"
+
+setup
+cli_log 0.88 $((NOW + 3600))
+arm > /dev/null
+post
+OUT=$(arm 95)
+[[ $OUT == *"Pause still active"* ]]; is "raising the mark on re-arm clears the old pause" "$?" "1"
+is "raising the mark resets NOTICED" "$(field 9)" "-"
+
 # --- a waiting timer gives way
 
 setup
@@ -220,6 +277,25 @@ stop_bg; waiter; sleep 1.1; post
 wait $PID; is "a tool call alone leaves the timer be (the turn's own last PostToolUse may land late)" "$?" "2"
 stop_bg; sleep 0.4; prompt
 wait $PID; is "a prompt while Stop settles (before the timer starts) makes it give way and keeps the turn active" "$?:$(field 4)" "0:1"
+
+setup
+cli_log 0.1 $((NOW + 3600))
+arm beat=30 > /dev/null
+stop_bg; waiter
+T0=$(date +%s)
+prompt
+wait $PID; CODE=$?
+T1=$(date +%s)
+is "superseded long timer exits early on next tick instead of waiting full interval" "$CODE:$(( T1 - T0 < 5 ))" "0:1"
+
+setup
+cli_log 0.1 $((NOW + 3600))
+arm beat=1 > /dev/null
+input Stop ',"stop_hook_active":false,"last_assistant_message":"done","background_tasks":[],"session_crons":[]' |
+  bash "$QB" hook 2> >(exit 0) &
+PID=$!
+wait $PID; CODE=$?
+is "orphaned timer whose parent pipe closed exits cleanly without setting ACTIVE=-1" "$CODE:$(field 4)" "0:0"
 
 rm -rf "$T"
 echo "$PASS passed, $FAIL failed"

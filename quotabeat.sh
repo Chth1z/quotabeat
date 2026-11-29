@@ -57,38 +57,66 @@ log() {
 # header and not always in order. So each value is the last of its kind in the log's tail, and a desktop log counts
 # only with this session's organization. (claude -p prints the headers to stdout instead: no reading there.)
 
-read_usage() {  # WIN (window:percent:reset ...) from the newest response this session can see
+scan_usage_file() {  # WIN from the last $2 bytes (0 = whole file) of $1; fails if wrong org or no rate-limit headers
   WIN=()
-  local f files=("$LOGS/$SID.txt") org=${CLAUDE_CODE_ORGANIZATION_UUID:-} line k v o u5 r5 u7 r7 ro ru5 rr5 ru7 rr7
-  [[ -n $org ]] && while IFS= read -r f; do files+=("$f"); done < <(ls -t "$LOGS"/sdk-*.txt 2> /dev/null | head -n 5)
+  local f=$1 cap=$2 org=$3 line k v o= u5= r5= u7= r7= ro= ru5= rr5= ru7= rr7=
+  local pat="response start \{|anthropic-(organization-id|ratelimit-unified-(5h|7d)-(utilization|reset))[\"']?: *[\"'][^\"']*"
+  while IFS= read -r line; do
+    if [[ $line == "response start {" ]]; then
+      if [[ $f != */sdk-* || $ro == "$org" ]]; then
+        [[ -n $ro ]] && o=$ro
+        [[ -n $ru5 ]] && u5=$ru5; [[ -n $rr5 ]] && r5=$rr5
+        [[ -n $ru7 ]] && u7=$ru7; [[ -n $rr7 ]] && r7=$rr7
+      fi
+      ro= ru5= rr5= ru7= rr7=
+      continue
+    fi
+    k=${line%%[\"\']*} v=${line##*[\"\']}
+    case $k in
+      *organization-id) ro=$v ;;
+      *5h-utilization) ru5=$v ;;
+      *5h-reset) rr5=$v ;;
+      *7d-utilization) ru7=$v ;;
+      *7d-reset) rr7=$v ;;
+    esac
+  done < <( { if (( cap > 0 )); then tail -c "$cap" "$f" 2> /dev/null | grep -oE "$pat"
+              else grep -oE "$pat" "$f" 2> /dev/null; fi
+              echo "response start {"; } )
+  [[ $f == */sdk-* && $o != "$org" ]] && return 1
+  window five_hour "$u5" "$r5"
+  window seven_day "$u7" "$r7"
+  (( ${#WIN[@]} ))
+}
+
+read_usage() {  # WIN (window:percent:reset ...) from the newest fresh response this session can see
+  WIN=()
+  [[ -n ${NOW:-} ]] || now
+  local f files=("$LOGS/$SID.txt") org=${CLAUDE_CODE_ORGANIZATION_UUID:-} sz cap w r maxr
+  [[ -n $org ]] && while IFS= read -r f; do files+=("$f"); done < <(ls -t "$LOGS"/sdk-*.txt 2> /dev/null | head -n 10)
   for f in "${files[@]}"; do
     [[ -r $f ]] || continue
-    o= u5= r5= u7= r7= ro= ru5= rr5= ru7= rr7=
-    while IFS= read -r line; do
-      if [[ $line == "response start {" ]]; then
-        if [[ $f != */sdk-* || $ro == "$org" ]]; then
-          [[ -n $ro ]] && o=$ro
-          [[ -n $ru5 ]] && u5=$ru5; [[ -n $rr5 ]] && r5=$rr5
-          [[ -n $ru7 ]] && u7=$ru7; [[ -n $rr7 ]] && r7=$rr7
-        fi
-        ro= ru5= rr5= ru7= rr7=
-        continue
+    sz=$(wc -c < "$f" 2> /dev/null)
+    sz=$(( ${sz:-0} + 0 ))
+    (( sz > 0 )) || continue
+    # Start with a fast 128 KB tail; widen progressively when count_tokens/debug bursts push rate-limit headers further back.
+    for cap in 131072 1048576 4194304 0; do
+      (( cap > 0 && cap >= sz )) && cap=0
+      if scan_usage_file "$f" "$cap" "$org"; then
+        maxr=0
+        for w in "${WIN[@]}"; do
+          r=${w##*:}
+          (( r > maxr )) && maxr=$r
+        done
+        (( maxr > NOW - TTL )) && return 0
+        WIN=()
+        break  # every window in this file expired over an hour ago: don't mask missing data with a stale "0%, 0%"
       fi
-      k=${line%%[\"\']*} v=${line##*[\"\']}
-      case $k in
-        *organization-id) ro=$v ;;
-        *5h-utilization) ru5=$v ;;
-        *5h-reset) rr5=$v ;;
-        *7d-utilization) ru7=$v ;;
-        *7d-reset) rr7=$v ;;
-      esac
-    done < <( { tail -c 131072 "$f" 2> /dev/null |
-                grep -oE "response start \{|anthropic-(organization-id|ratelimit-unified-(5h|7d)-(utilization|reset))[\"']?: *[\"'][^\"']*";
-                echo "response start {"; } )
-    [[ $f == */sdk-* && $o != "$org" ]] && continue
-    window five_hour "$u5" "$r5"
-    window seven_day "$u7" "$r7"
-    (( ${#WIN[@]} )) && return 0
+      (( cap == 0 )) && break
+      if (( cap == 131072 )); then
+        grep -q 'anthropic-ratelimit-unified-' "$f" 2> /dev/null || break
+        [[ $f != */sdk-* ]] || grep -qF "$org" "$f" 2> /dev/null || break
+      fi
+    done
   done
   return 1
 }
@@ -131,6 +159,7 @@ context_tokens() {  # CTX: this session's context size ("511k tokens") from its 
   for f in "$CFG"/projects/*/"$SID".jsonl; do
     [[ -r $f ]] || continue
     u=$(tail -c 400000 "$f" | grep -oE '"usage":\{[^}]*' | tail -n 1)
+    [[ -n $u ]] || u=$(tail -c 2097152 "$f" | grep -oE '"usage":\{[^}]*' | tail -n 1)
     [[ $u =~ \"input_tokens\":([0-9]+) ]] && i=${BASH_REMATCH[1]}
     [[ $u =~ \"cache_creation_input_tokens\":([0-9]+) ]] && c=${BASH_REMATCH[1]}
     [[ $u =~ \"cache_read_input_tokens\":([0-9]+) ]] && r=${BASH_REMATCH[1]}
@@ -155,13 +184,13 @@ context_tokens() {  # CTX: this session's context size ("511k tokens") from its 
 
 load_state() {
   S=$DIR/$SID
-  [[ -r $S ]] && read -r M5 M7 BEAT IDLE ACTIVE SINCE GEN WAKE ARMED NOTICED < "$S"
+  [[ -r $S ]] && read -r M5 M7 BEAT IDLE ACTIVE SINCE GEN WAKE ARMED NOTICED < "$S" && [[ -n ${NOTICED:-} ]]
 }
 
 save_state() {
   [[ -d $DIR ]] || mkdir -p "$DIR"
   printf '%s %s %s %s %s %s %s %s %s %s\n' "$M5" "$M7" "$BEAT" "$IDLE" "$ACTIVE" "$SINCE" "$GEN" "$WAKE" "$ARMED" \
-    "$NOTICED" > "$S.$$" && mv -f "$S.$$" "$S"
+    "$NOTICED" > "$S.$$" && mv -f "$S.$$" "$S" || { rm -f "$S.$$"; return 1; }
 }
 
 prune() {  # NOTICED forgets the windows that have reset
@@ -209,6 +238,7 @@ arm() {
   shopt -u nocasematch
   if (( off )); then
     rm -f "$S"
+    log "arm: off"
     echo "quotabeat is off for this session: no stop at a mark, no heartbeat."
     return 0
   fi
@@ -226,8 +256,28 @@ arm() {
     fi
   done
   now
-  ACTIVE=1 SINCE=0 GEN=0 WAKE=0 ARMED=$NOW NOTICED=-
+  # Re-arming after a reload preserves any still-active pause notice unless that mark was raised or turned off.
+  local prev_m5=0 prev_m7=0 prev_noticed=- keep=- resume_wake=0 e n r _b _i _a _s _g _w _ar
+  if [[ -r $S ]] && read -r prev_m5 prev_m7 _b _i _a _s _g _w _ar prev_noticed < "$S"; then
+    for e in ${prev_noticed//,/ }; do
+      [[ $e == *@* ]] || continue
+      n=${e%%@*} r=${e#*@} r=${r%%:*}
+      [[ $r =~ ^[0-9]+$ ]] && (( r > NOW )) || continue
+      case $n in
+        five_hour) [[ $prev_m5 =~ ^[0-9]+$ ]] && (( M5 > 0 && M5 <= prev_m5 )) || continue ;;
+        seven_day) [[ $prev_m7 =~ ^[0-9]+$ ]] && (( M7 > 0 && M7 <= prev_m7 )) || continue ;;
+        *) continue ;;
+      esac
+      keep+=",$e"
+      (( r > resume_wake )) && resume_wake=$r
+    done
+  fi
+  ACTIVE=1 SINCE=0 GEN=0 WAKE=0 ARMED=$NOW NOTICED=$keep
   save_state
+  if (( resume_wake )); then
+    clock $(( resume_wake + U ))
+    note+=" Pause still active: will wake at $CLOCK."
+  fi
   local stop="stop at ${M5}% of the 5-hour window and ${M7}% of the weekly"
   (( M5 == 0 )) && stop="stop at ${M7}% of the weekly window (5-hour off)"
   (( M7 == 0 )) && stop="stop at ${M5}% of the 5-hour window (weekly off)"
@@ -245,6 +295,9 @@ arm() {
   else
     usage="No usage reading yet: $NO_READING, so nothing stops this session at a mark until they come."
   fi
+  local rw=
+  (( resume_wake )) && rw=" (resume wake $(( resume_wake + U )))"
+  log "arm: $M5 $M7 $BEAT $IDLE | $usage$rw"
   echo "quotabeat on: $stop; $beat. $usage$note${bad:+ Ignored:$bad.}"
 }
 
@@ -284,18 +337,21 @@ post() {  # PostToolUse, in the background: the notice at a mark
       fi
     fi
   fi
+  if [[ -n $msg ]]; then
+    printf '%s\n' "$msg" >&3 || { log "parent gone"; return 0; }
+    (( changed )) && { prune; save_state; }
+    log "notice: $msg"
+    return 2
+  fi
   (( changed )) && { prune; save_state; }
-  [[ -n $msg ]] || return 0
-  log "notice: $msg"
-  printf '%s\n' "$msg" >&3
-  return 2
+  return 0
 }
 
 stop() {  # Stop, in the background: the timer
   load_state || return 0
   (( ACTIVE < 0 )) && { ACTIVE=0; save_state; }
   now
-  local t=$NOW s0="$M5:$M7:$BEAT:$IDLE:$SINCE:$GEN:$WAKE:$ARMED" h n r l told=0 wake=0 next=0 need k names=
+  local t=$NOW s0="$M5:$M7:$BEAT:$IDLE:$SINCE:$GEN:$WAKE:$ARMED" h e n r l told=0 wake=0 next=0 need k names=
   sleep 2  # the turn's last tool's PostToolUse lands first
   load_state || return 0
   [[ "$M5:$M7:$BEAT:$IDLE:$SINCE:$GEN:$WAKE:$ARMED" == "$s0" ]] || { log "gave way"; return 0; }
@@ -310,7 +366,18 @@ stop() {  # Stop, in the background: the timer
     [[ ,$NOTICED, == *",$n@"* ]] && told=1
     (( r > wake )) && wake=$r
     name "$n"
-    names+="${names:+ and }$NAME"
+    [[ " $names " == *" $NAME "* ]] || names+="${names:+ and }$NAME"
+  done
+  # A window already noticed and not yet reset keeps its pause even if read_usage momentarily misses a fresh header.
+  for e in ${NOTICED//,/ }; do
+    [[ $e == *@* ]] || continue
+    n=${e%%@*} r=${e#*@} r=${r%%:*}
+    case $n in five_hour) (( M5 > 0 )) || continue ;; seven_day) (( M7 > 0 )) || continue ;; *) continue ;; esac
+    [[ $r =~ ^[0-9]+$ ]] && (( r > NOW )) || continue
+    told=1
+    (( r > wake )) && wake=$r
+    name "$n"
+    [[ " $names " == *" $NAME "* ]] || names+="${names:+ and }$NAME"
   done
   if (( told )); then
     for h in "${HITS[@]}"; do
@@ -338,23 +405,27 @@ stop() {  # Stop, in the background: the timer
   log "stop: since $SINCE, wake $wake, next $next"
   (( next )) || return 0
   while :; do
-    # A minute at most per sleep, then a look at the clock: a sleep may not count the time the machine is asleep.
-    while now; (( NOW < next )); do sleep $(( next - NOW < U ? next - NOW : U )); done
+    # A minute at most per sleep, then look at the clock (sleep may not count machine sleep) and our own turn.
+    while now; (( NOW < next )); do
+      sleep $(( next - NOW < U ? next - NOW : U ))
+      load_state || { log "disarmed"; return 0; }
+      [[ $GEN == "$$" ]] || { log "gave way"; return 0; }  # a newer turn's timer, or the user wrote
+    done
     load_state || { log "disarmed"; return 0; }
-    [[ $GEN == "$$" ]] || { log "gave way"; return 0; }  # a newer turn's timer, or the user wrote
+    [[ $GEN == "$$" ]] || { log "gave way"; return 0; }
     if (( next == wake )); then
+      printf 'The %s window has reset: go on with the paused work.\n' "$names" >&3 || { log "parent gone"; return 0; }
       ACTIVE=1 WAKE=0
       prune
       save_state
       log "wake-up"
-      printf 'The %s window has reset: go on with the paused work.\n' "$names" >&3
       return 2
     fi
     if (( NOW - t <= WARM )); then
+      echo 'heartbeat: reply with exactly . and nothing else.' >&3 || { log "parent gone"; return 0; }
       ACTIVE=-1
       save_state
       log "heartbeat"
-      echo 'heartbeat: reply with exactly . and nothing else.' >&3
       return 2
     fi
     # The machine slept past the time the cache is surely warm: a heartbeat now might only pay to write it again.
@@ -365,6 +436,7 @@ stop() {  # Stop, in the background: the timer
 }
 
 hook() {
+  trap '' PIPE  # if the parent Claude process was recycled, writing to fd 3 fails cleanly instead of leaving stale state
   exec 3>&2 2> /dev/null  # on exit 2 Claude reads stderr: only the note goes there (fd 3), never a stray error
   IFS= read -r -d '' -n 16384 IN  # the fields used come first; a tool's output can run long
   (( ${#IN} >= 16384 )) && cat > /dev/null
