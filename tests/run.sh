@@ -18,7 +18,7 @@ setup() {
   [[ -n ${T:-} ]] && rm -rf "$T"
   T=$(mktemp -d)
   export CLAUDE_CONFIG_DIR=$T QUOTABEAT_UNIT=1
-  unset CLAUDE_CODE_SESSION_ID CLAUDE_CODE_ORGANIZATION_UUID ANTHROPIC_LOG DEBUG DEBUG_SDK DEBUG_CLAUDE_AGENT_SDK
+  unset CLAUDE_CODE_SESSION_ID CLAUDE_CODE_ORGANIZATION_UUID CLAUDE_CODE_HOST_SESSION_ID CLAUDE_CODE_DISABLE_CRON ANTHROPIC_LOG DEBUG DEBUG_SDK DEBUG_CLAUDE_AGENT_SDK
   mkdir -p "$T/projects/p" "$T/debug"
   TR=$T/projects/p/s1.jsonl
   : > "$TR"
@@ -47,7 +47,7 @@ post() {  # a tool ran: the async PostToolUse hook's stderr and exit code
 }
 prompt() { input UserPromptSubmit ',"prompt":"hi"' | bash "$QB" hook; }
 state() { cat "$T/quotabeat/s1"; }
-# 0 m5, 1 m7, 2 beat, 3 idle, 4 active, 5 since, 6 gen, 7 wake, 8 armed, 9 noticed
+# 0 m5, 1 m7, 2 beat, 3 idle, 4 active, 5 since, 6 gen, 7 wake, 8 armed, 9 noticed, 10 cron_id, 11 cron_at, 12 last_act
 field() { local f; read -ra f < "$T/quotabeat/s1"; echo "${f[$1]}"; }
 set_field() { local f; read -ra f < "$T/quotabeat/s1"; f[$1]=$2; echo "${f[*]}" > "$T/quotabeat/s1"; }
 stop_bg() {  # the turn ends: its Stop hook runs in the background
@@ -121,7 +121,7 @@ has "terminal log widens past 128 KB of trailing debug noise" "$(arm)" "Usage no
 setup
 cli_log 0.06 $((NOW + 3600)) 0.94 $((NOW + 86400))
 has "arm: defaults" "$(arm)" "quotabeat on: stop at 87% of the 5-hour window and 97% of the weekly; a heartbeat every 47 minutes while the session waits: 7 after a stop, all the way through a quota pause when that costs less than a cold cache. Usage now: 5h 6%"
-is "arm: state" "$(state)" "87 97 47 7 1 0 0 0 $(field 8) -"
+is "arm: state" "$(state)" "87 97 47 7 1 0 0 0 $(field 8) - - 0 $(field 8)"
 arm 80 90 > /dev/null; is "arm: two numbers" "$(field 0) $(field 1)" "80 90"
 arm 85% > /dev/null; is "arm: one number, a percent sign" "$(field 0) $(field 1)" "85 97"
 arm week=off Beat=30 IDLE=3 > /dev/null; is "arm: key=value, any case" "$(field 0) $(field 1) $(field 2) $(field 3)" "87 0 30 3"
@@ -296,6 +296,169 @@ input Stop ',"stop_hook_active":false,"last_assistant_message":"done","backgroun
 PID=$!
 wait $PID; CODE=$?
 is "orphaned timer whose parent pipe closed exits cleanly without setting ACTIVE=-1" "$CODE:$(field 4)" "0:0"
+
+# --- backward compatibility & Desktop fast path
+
+setup
+cli_log 0.5 $((NOW + 3600))
+mkdir -p "$T/quotabeat"
+printf '87 97 47 7 0 0 0 0 %s -\n' "$NOW" > "$T/quotabeat/s1"
+post
+is "legacy 10-field state file loads cleanly and upgrades to 13 fields" "$CODE:$(field 4):$(field 10):$(field 11)" "0:1:-:0"
+
+setup
+export CLAUDE_CODE_HOST_SESSION_ID=host-1 CLAUDE_CODE_ORGANIZATION_UUID=org-d
+cli_log 0.11 $((NOW + 3600))
+desk_log sdk-desk.txt org-d 0.77 $((NOW + 3600)) 0.33 $((NOW + 86400))
+has "desktop prioritizes sdk-*.txt over <SID>.txt" "$(arm)" "Usage now: 5h 77%"
+
+# --- Desktop managed session shield (CronCreate lifecycle)
+
+setup
+export CLAUDE_CODE_HOST_SESSION_ID=host-1 CLAUDE_CODE_ORGANIZATION_UUID=org-d
+desk_log sdk-desk.txt org-d 0.25 $((NOW + 3600)) 0.30 $((NOW + 86400))
+OUT=$(arm)
+has "desktop arm requests one-shot CronCreate shield" "$OUT" 'Desktop shield: call CronCreate (load via ToolSearch if deferred) with cron "'
+has "desktop arm uses [quotabeat-cron] shield check prompt" "$OUT" 'recurring: false, durable: false, prompt: "[quotabeat-cron] shield check"'
+[[ $OUT =~ cron\ \"([0-9]+)\  ]] && CM=${BASH_REMATCH[1]} || CM=-1
+is "desktop arm shield minute avoids :00/:30 early-jitter slots" "$(( CM >= 0 && CM % 30 != 0 ))" "1"
+has "desktop arm with CLAUDE_CODE_DISABLE_CRON=1 skips shield" "$(CLAUDE_CODE_DISABLE_CRON=1 arm)" "Usage now: 5h 25%"
+[[ $(CLAUDE_CODE_DISABLE_CRON=1 arm) == *"Desktop shield"* ]]; is "CLAUDE_CODE_DISABLE_CRON=1 emits no shield directive" "$?" "1"
+[[ $(arm idle=0) == *"Desktop shield"* ]]; is "desktop arm with idle=0 emits no idle shield" "$?" "1"
+
+# Cancel old shield cron when stopping or switching to idle=0
+arm > /dev/null
+set_field 10 "cron-idle-1"
+has "desktop arm idle=0 cancels previous shield cron" "$(arm idle=0)" "Cancel old Desktop shield cron cron-idle-1 with CronDelete."
+arm > /dev/null
+set_field 10 "cron-idle-2"
+has "desktop arm stop cancels previous shield cron" "$(arm stop)" "Cancel Desktop shield cron cron-idle-2 with CronDelete."
+
+# Pause mark hit on Desktop: jitter-free cron, replaces old idle shield, >68h weekly cap
+setup
+export CLAUDE_CODE_HOST_SESSION_ID=host-1 CLAUDE_CODE_ORGANIZATION_UUID=org-d
+arm > /dev/null
+set_field 10 "cron-idle-9"
+# Force reset + 1 to land right on a :00 or :30 minute boundary
+BASE_30=$(( ((NOW / 1800) + 2) * 1800 ))
+desk_log sdk-desk.txt org-d 0.89 $((BASE_30 - 1)) 0.20 $((NOW + 86400))
+post
+is "desktop mark hit exits 2" "$CODE" "2"
+has "desktop mark hit upgrades to wake CronCreate" "$OUT" 'prompt: "[quotabeat-cron] The 5-hour window has reset: go on with the paused work."'
+has "desktop mark hit cancels old idle shield" "$OUT" "cancel old shield cron cron-idle-9 with CronDelete."
+[[ $OUT =~ cron\ \"([0-9]+)\  ]] && CM=${BASH_REMATCH[1]} || CM=-1
+is "desktop wake cron skips :00/:30 boundary (0 ms jitter, never early)" "$(( CM >= 0 && CM % 30 != 0 ))" "1"
+
+setup
+export CLAUDE_CODE_HOST_SESSION_ID=host-1 CLAUDE_CODE_ORGANIZATION_UUID=org-d
+arm > /dev/null
+desk_log sdk-desk.txt org-d 0.20 $((NOW + 3600)) 0.98 $((NOW + 400000))
+post
+has "desktop weekly pause >68h caps cron into checkpoint segment" "$OUT" '[quotabeat-cron] Weekly pause checkpoint: check usage and reschedule wake-up if not yet reset.'
+
+# Re-arming a paused Desktop session requests wake cron, not idle shield
+has "desktop re-arm during active pause schedules wake/checkpoint cron" "$(arm)" "Desktop shield: call CronCreate"
+has "desktop re-arm during long weekly pause uses checkpoint prompt" "$(arm)" "Weekly pause checkpoint"
+
+# --- Stop >16 KB stdin + session_crons closed-loop verification & deduplication
+
+setup
+export CLAUDE_CODE_HOST_SESSION_ID=host-1 CLAUDE_CODE_ORGANIZATION_UUID=org-d
+desk_log sdk-desk.txt org-d 0.88 $((NOW + 6)) 0.20 $((NOW + 86400))
+arm beat=1 > /dev/null
+post
+BIG_MSG=$(printf '%025000d' 0)
+input Stop ",\"stop_hook_active\":false,\"last_assistant_message\":\"$BIG_MSG\",\"background_tasks\":[],\"session_crons\":[{\"id\":\"user-1\",\"schedule\":\"0 9 * * *\",\"recurring\":true,\"prompt\":\"daily standup\"},{\"id\":\"qb-wake-1\",\"schedule\":\"11 6 30 11 *\",\"recurring\":false,\"prompt\":\"[quotabeat-cron] The 5-hour window has reset: go on with the paused work.\"}]" |
+  bash "$QB" hook 2> "$T/stop.err" &
+PID=$!
+waiter || is "stop with >16KB message and session_crons waits" no yes
+is "stop parses qb-wake-1 past 25KB message (ignoring user-1)" "$(field 10)" "qb-wake-1"
+# Simulate CronCreate firing at reset: UserPromptSubmit runs and Stop safety-net yields with 0 double-wake
+UPS_OUT=$(input UserPromptSubmit ',"prompt":"[quotabeat-cron] The 5-hour window has reset: go on with the paused work."' | bash "$QB" hook)
+wait $PID; CODE=$?
+is "when wake cron fires, Stop safety-net exits cleanly without double-waking" "$CODE:$(cat "$T/stop.err")" "0:"
+is "wake cron clears WAKE and CRON_ID and marks turn active" "$(field 7):$(field 10):$(field 4)" "0:-:1"
+has "wake cron on Desktop injects fresh post-task shield guidance" "$UPS_OUT" "schedule a fresh Desktop shield via CronCreate"
+
+# Graceful fallback on Desktop when session_crons has no [quotabeat-cron] (e.g. cron refused/skipped)
+setup
+export CLAUDE_CODE_HOST_SESSION_ID=host-1 CLAUDE_CODE_ORGANIZATION_UUID=org-d
+desk_log sdk-desk.txt org-d 0.88 $((NOW + 6)) 0.20 $((NOW + 86400))
+arm beat=1 > /dev/null
+post
+stop_bg; wait $PID; CODE=$?
+is "desktop without active wake cron seamlessly falls back to Stop timer" "$CODE:$(cat "$T/stop.err")" "2:$RESET_NOTE"
+
+# --- UserPromptSubmit [quotabeat-cron] 0-token blocking & adaptive shield renewal
+
+setup
+export CLAUDE_CODE_HOST_SESSION_ID=host-1 CLAUDE_CODE_ORGANIZATION_UUID=org-d
+# Disarmed session blocks stale cron with 0 tokens
+UPS_OUT=$(input UserPromptSubmit ',"prompt":"[quotabeat-cron] shield check"' | bash "$QB" hook)
+has "disarmed session blocks stale [quotabeat-cron] with 0 tokens" "$UPS_OUT" '"decision":"block"'
+has "block hides original prompt" "$UPS_OUT" '"suppressOriginalPrompt":true'
+
+# Idle window complete -> 0-token block
+desk_log sdk-desk.txt org-d 0.20 $((NOW + 3600)) 0.20 $((NOW + 86400))
+arm beat=5 idle=2 > /dev/null
+set_field 5 $((NOW - 20))   # SINCE 20s ago > idle*beat=10s
+set_field 10 "cron-done"
+set_field 12 $((NOW - 2))   # cache still warm
+UPS_OUT=$(input UserPromptSubmit ',"prompt":"[quotabeat-cron] shield check"' | bash "$QB" hook)
+has "completed idle window blocks shield check with 0 tokens" "$UPS_OUT" '"decision":"block"'
+is "completed idle window clears CRON_ID" "$(field 10)" "-"
+
+# Cold cache after machine sleep -> 0-token block (no 20x cache write)
+arm beat=10 idle=5 > /dev/null
+set_field 5 $((NOW - 5))
+set_field 10 "cron-sleep"
+set_field 12 $((NOW - 60))  # > WARM (53s)
+UPS_OUT=$(input UserPromptSubmit ',"prompt":"[quotabeat-cron] shield check"' | bash "$QB" hook)
+has "cold cache after sleep blocks shield check with 0 tokens" "$UPS_OUT" '"decision":"block"'
+
+# Remaining idle beats + warm cache -> renews shield AND CronCreate PostToolUse does NOT reset SINCE!
+arm beat=10 idle=5 > /dev/null
+ANCHOR=$((NOW - 5))
+set_field 5 "$ANCHOR"
+set_field 10 "cron-mid"
+set_field 12 $((NOW - 5))   # warm
+UPS_OUT=$(input UserPromptSubmit ',"prompt":"[quotabeat-cron] shield check"' | bash "$QB" hook)
+has "remaining idle beats renews shield via additionalContext" "$UPS_OUT" 'quotabeat shield renewal'
+is "shield renewal marks ACTIVE=-1 so SINCE stays anchored" "$(field 4)" "-1"
+input PostToolUse ',"tool_name":"CronCreate","tool_input":{},"tool_response":{}}' | bash "$QB" hook 2> /dev/null
+is "PostToolUse for CronCreate during renewal keeps ACTIVE=-1 (no infinite renewal loop)" "$(field 4)" "-1"
+input PostToolUse ',"tool_name":"Bash","tool_input":{},"tool_response":{}}' | bash "$QB" hook 2> /dev/null
+is "PostToolUse for real tool (Bash) still sets ACTIVE=1" "$(field 4)" "1"
+
+# Stale shield firing while pause wake cron already covers reset -> 0-token block
+arm beat=10 idle=5 > /dev/null
+set_field 7 $((NOW + 100))
+set_field 11 $((NOW + 120))
+UPS_OUT=$(input UserPromptSubmit ',"prompt":"[quotabeat-cron] shield check"' | bash "$QB" hook)
+has "stale shield superseded by wake cron blocks with 0 tokens" "$UPS_OUT" '"decision":"block"'
+
+# Stale wake cron firing after pause already cleared -> 0-token block
+arm beat=10 idle=5 > /dev/null
+UPS_OUT=$(input UserPromptSubmit ',"prompt":"[quotabeat-cron] The 5-hour window has reset: go on with the paused work."' | bash "$QB" hook)
+has "stale wake cron after pause cleared blocks with 0 tokens" "$UPS_OUT" '"decision":"block"'
+
+# Weekly pause checkpoint still paused -> renews next checkpoint/wake
+arm beat=10 idle=5 > /dev/null
+desk_log sdk-desk.txt org-d 0.20 $((NOW + 3600)) 0.98 $((NOW + 500))
+set_field 7 $((NOW + 501))
+set_field 9 "-,seven_day@$((NOW + 500)):1"
+UPS_OUT=$(input UserPromptSubmit ',"prompt":"[quotabeat-cron] Weekly pause checkpoint: check usage and reschedule wake-up if not yet reset."' | bash "$QB" hook)
+has "weekly checkpoint while still paused schedules next wake cron" "$UPS_OUT" 'quotabeat pause checkpoint: still waiting for reset.'
+
+# --- StopFailure (rate_limit / 429 rescue without heartbeats)
+
+setup
+cli_log 1.0 $((NOW + 5)) 0.4 $((NOW + 86400))
+arm beat=1 > /dev/null
+input StopFailure ',"error":"rate_limit","error_details":"429"' | bash "$QB" hook 2> "$T/sf.err" &
+PID=$!
+wait $PID; CODE=$?
+is "StopFailure rate_limit waits for reset without heartbeats and wakes with exit 2" "$CODE:$(cat "$T/sf.err")" "2:$RESET_NOTE"
 
 rm -rf "$T"
 echo "$PASS passed, $FAIL failed"

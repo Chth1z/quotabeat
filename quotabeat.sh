@@ -5,18 +5,21 @@
 #
 #   arm [args]  the !`...` line of SKILL.md, run when /quotabeat is invoked: this session's marks and heartbeats
 #   hook        the skill's hooks, by event:
-#                 PostToolUse       at a mark, tells Claude to wrap up and end the turn
+#                 PostToolUse       at a mark, tells Claude to wrap up and end the turn (and upgrade Desktop shield)
 #                 Stop              the timer: after a turn told to stop at a mark, waits for the reset and wakes the
 #                                   session to go on, with heartbeats through the pause where they cost less than a
 #                                   cold cache; after any other turn, IDLE heartbeats, one every BEAT minutes
-#                 UserPromptSubmit  the user wrote: a waiting timer gives way
+#                 StopFailure       on rate_limit (429), falls back to waiting for the reset without heartbeats
+#                 UserPromptSubmit  synchronous: lets a waiting timer give way on user prompts, and handles
+#                                   [quotabeat-cron] shield/wake firings (0-token block when expired/cold/off)
 #                 SessionEnd        forgets the session
 #
-# PostToolUse and Stop run in the background (asyncRewake): exit 2 wakes Claude with what the hook wrote to stderr. A
-# heartbeat is such a wake-up with nothing to do: its request reads the conversation from the prompt cache at a tenth
-# of the price of fresh input, which renews the cache's hour; Claude answers "." and that turn's Stop starts the next
-# timer. The newest timer wins; older ones give way when they wake. A heartbeat goes out only while the cache is surely
-# still warm: after the machine slept past that, one would only pay to write the cache again.
+# PostToolUse, Stop and StopFailure run in the background (asyncRewake): exit 2 wakes Claude with what the hook wrote
+# to stderr. A heartbeat is such a wake-up with nothing to do: its request reads the conversation from the prompt cache
+# at a tenth of the price of fresh input, which renews the cache's hour; Claude answers "." and that turn's Stop starts
+# the next timer. On Claude Desktop (CLAUDE_CODE_HOST_SESSION_ID set), an adaptive one-shot CronCreate shield holds
+# Desktop's "cron" evictionHold so CliGovernor memory-pressure sweeps cannot kill a managed session while idle or
+# paused, while Stop still drives low-cost 1-request heartbeats and acts as a deduplicated safety-net wake timer.
 #
 # Bash 3.2+ and coreutils (Git Bash on Windows). QUOTABEAT_UNIT is the seconds in a minute (the tests shorten it); a
 # file <config>/quotabeat/debug makes the hooks log what they do to debug.log beside it.
@@ -34,6 +37,7 @@ WARM=$(( TTL - 7 * U ))  # surely warm this long after a turn ends: the read cam
 # Prices in tenths of fresh input, with the 1-hour cache: a heartbeat reads the cached conversation (1); a session that
 # comes back to a cold cache writes it all again (20) where a warm one reads it (1).
 CACHE_READ=1 CACHE_WRITE=20
+SHIELD_MAX_SPAN=$(( 68 * 60 * U ))  # safely under Claude Desktop's 72h (Y1a = 2592e5 ms) single-cron evictionHold cap
 
 now() { printf -v NOW '%(%s)T' -1 2> /dev/null || NOW=$(date +%s); }
 
@@ -48,6 +52,51 @@ log() {
   local t
   printf -v t '%(%F %T)T' -1 2> /dev/null || t=$(date '+%F %T')
   printf '%s %s %s %s\n' "$t" "$SID" "$$" "$*" >> "$DIR/debug.log"
+}
+
+desktop_cron_on() {  # true inside Claude Desktop unless cron scheduling was explicitly disabled
+  [[ -n ${CLAUDE_CODE_HOST_SESSION_ID:-} && ${CLAUDE_CODE_DISABLE_CRON:-} != 1 && ${CLAUDE_CODE_DISABLE_CRON:-} != true ]]
+}
+
+cron_expr() {  # CRON_EXPR ("M H DoM Mon *"), CRON_EPOCH, CRON_CAPPED (0/1) for target epoch $1
+  [[ -n ${NOW:-} ]] || now
+  local target=$1
+  CRON_CAPPED=0
+  if (( target > NOW + SHIELD_MAX_SPAN )); then
+    target=$(( NOW + SHIELD_MAX_SPAN ))
+    CRON_CAPPED=1
+  fi
+  # Round up to the next full wall-clock minute strictly in the future so CronCreate matches today/this week (never
+  # next year), and skip local :00/:30 where Claude Code's one-shot jitter (Hvi) fires up to 90s early.
+  local t=$(( ((target + 59) / 60) * 60 )) m h d mo
+  (( t < NOW + 60 )) && t=$(( ((NOW + 60 + 59) / 60) * 60 ))
+  while :; do
+    if printf -v m '%(%M)T' "$t" 2> /dev/null; then
+      printf -v h '%(%H)T' "$t"
+      printf -v d '%(%d)T' "$t"
+      printf -v mo '%(%m)T' "$t"
+    else
+      read -r m h d mo < <(date -d "@$t" '+%M %H %d %m' 2> /dev/null || date -r "$t" '+%M %H %d %m')
+    fi
+    (( 10#$m % 30 == 0 )) || break
+    t=$(( t + 60 ))
+  done
+  CRON_EPOCH=$t
+  CRON_EXPR="$(( 10#$m )) $(( 10#$h )) $(( 10#$d )) $(( 10#$mo )) *"
+}
+
+ups_block() {  # UserPromptSubmit JSON: drop a stale/expired [quotabeat-cron] prompt with 0 API tokens
+  local r=$1
+  r=${r//\\/\\\\}
+  r=${r//\"/\\\"}
+  printf '{"decision":"block","reason":"%s","hookSpecificOutput":{"hookEventName":"UserPromptSubmit","suppressOriginalPrompt":true}}\n' "$r"
+}
+
+ups_context() {  # UserPromptSubmit JSON: inject guidance into the waking turn
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"%s"}}\n' "$s"
 }
 
 # --- usage. Every API response carries the account's usage in its headers: anthropic-ratelimit-unified-5h-utilization
@@ -91,8 +140,15 @@ scan_usage_file() {  # WIN from the last $2 bytes (0 = whole file) of $1; fails 
 read_usage() {  # WIN (window:percent:reset ...) from the newest fresh response this session can see
   WIN=()
   [[ -n ${NOW:-} ]] || now
-  local f files=("$LOGS/$SID.txt") org=${CLAUDE_CODE_ORGANIZATION_UUID:-} sz cap w r maxr
-  [[ -n $org ]] && while IFS= read -r f; do files+=("$f"); done < <(ls -t "$LOGS"/sdk-*.txt 2> /dev/null | head -n 10)
+  local f files=() org=${CLAUDE_CODE_ORGANIZATION_UUID:-} sz cap w r maxr
+  if [[ -n ${CLAUDE_CODE_HOST_SESSION_ID:-} && -n $org ]]; then
+    # In Claude Desktop, rate-limit headers live in sdk-*.txt while <SID>.txt holds multi-MB non-SDK logs with 0 hits.
+    while IFS= read -r f; do files+=("$f"); done < <(ls -t "$LOGS"/sdk-*.txt 2> /dev/null | head -n 10)
+    files+=("$LOGS/$SID.txt")
+  else
+    files=("$LOGS/$SID.txt")
+    [[ -n $org ]] && while IFS= read -r f; do files+=("$f"); done < <(ls -t "$LOGS"/sdk-*.txt 2> /dev/null | head -n 10)
+  fi
   for f in "${files[@]}"; do
     [[ -r $f ]] || continue
     sz=$(wc -c < "$f" 2> /dev/null)
@@ -171,26 +227,52 @@ context_tokens() {  # CTX: this session's context size ("511k tokens") from its 
   return 1
 }
 
-# --- a session's state, one line: m5 m7 beat idle active since gen wake armed noticed. No file: not armed.
-#   m5 m7 beat idle  the marks (percent, 0 off), minutes between heartbeats (0 off), heartbeats after a stop
-#   active since     1 once a real turn ran (a prompt, a tool call, arming, a wake-up) since the last Stop, -1 from a
-#                    heartbeat until its own wake-up arrives (the desktop app hands that over as a prompt, which then
-#                    is no real turn); when the last real turn ended: heartbeat k after it is due at since + k * beat,
-#                    while k <= idle
-#   gen wake         the waiting timer's process (0 none, -pid after a user prompt); when a paused session wakes (0 not
-#                    paused)
-#   armed noticed    when it was armed; the notices given, ",five_hour@<reset>:<level>,...", and ",blind" once told
-#                    there is no reading
+parse_qb_crons() {  # FOUND_WAKE_CRON, FOUND_SHIELD_CRON, HAS_CRONS_FIELD from Stop stdin $IN
+  FOUND_WAKE_CRON= FOUND_SHIELD_CRON= HAS_CRONS_FIELD=0
+  [[ $IN == *'"session_crons":['* ]] || return 0
+  HAS_CRONS_FIELD=1
+  local sc=${IN##*'"session_crons":['} id pr
+  [[ $sc == ']'* ]] && return 0
+  sc=${sc%%'}]'*}
+  [[ -n $sc ]] || return 0
+  local pat='"id":"([^"]+)"[^}]*"prompt":"([^"]*)"'
+  while [[ $sc =~ $pat ]]; do
+    id=${BASH_REMATCH[1]}
+    pr=${BASH_REMATCH[2]}
+    sc=${sc#*"${BASH_REMATCH[0]}"}
+    [[ $pr == *'[quotabeat-cron]'* ]] || continue
+    if [[ $pr == *'shield check'* ]]; then
+      FOUND_SHIELD_CRON=$id
+    else
+      FOUND_WAKE_CRON=$id
+    fi
+  done
+}
+
+# --- a session's state, one line: m5 m7 beat idle active since gen wake armed noticed cron_id cron_at last_act.
+# No file: not armed. (Old 10-field files are accepted; the trailing 3 fields default to - 0 0.)
+#   m5 m7 beat idle   the marks (percent, 0 off), minutes between heartbeats (0 off), heartbeats after a stop
+#   active since      1 once a real turn ran since the last Stop, -1 from a heartbeat or shield renewal until its own
+#                     turn ends; when the last real turn ended: heartbeat k is due at since + k * beat, while k <= idle
+#   gen wake          the waiting timer's process (0 none, -pid after a prompt/wake); when a paused session wakes (0 no)
+#   armed noticed     when it was armed; the notices given, ",five_hour@<reset>:<level>,...", and ",blind" once told
+#   cron_id cron_at   live [quotabeat-cron] CronCreate job id (- none) and scheduled target epoch (0 none)
+#   last_act          epoch when the last turn ended (for cold-cache detection in UserPromptSubmit after sleep)
 
 load_state() {
   S=$DIR/$SID
-  [[ -r $S ]] && read -r M5 M7 BEAT IDLE ACTIVE SINCE GEN WAKE ARMED NOTICED < "$S" && [[ -n ${NOTICED:-} ]]
+  [[ -r $S ]] || return 1
+  CRON_ID=- CRON_AT=0 LAST_ACT=0
+  read -r M5 M7 BEAT IDLE ACTIVE SINCE GEN WAKE ARMED NOTICED CRON_ID CRON_AT LAST_ACT < "$S" || [[ -n ${NOTICED:-} ]] || return 1
+  [[ -n ${NOTICED:-} ]] || return 1
+  : "${CRON_ID:=-}" "${CRON_AT:=0}" "${LAST_ACT:=0}"
 }
 
 save_state() {
   [[ -d $DIR ]] || mkdir -p "$DIR"
-  printf '%s %s %s %s %s %s %s %s %s %s\n' "$M5" "$M7" "$BEAT" "$IDLE" "$ACTIVE" "$SINCE" "$GEN" "$WAKE" "$ARMED" \
-    "$NOTICED" > "$S.$$" && mv -f "$S.$$" "$S" || { rm -f "$S.$$"; return 1; }
+  printf '%s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
+    "$M5" "$M7" "$BEAT" "$IDLE" "$ACTIVE" "$SINCE" "$GEN" "$WAKE" "$ARMED" "$NOTICED" \
+    "${CRON_ID:--}" "${CRON_AT:-0}" "${LAST_ACT:-0}" > "$S.$$" && mv -f "$S.$$" "$S" || { rm -f "$S.$$"; return 1; }
 }
 
 prune() {  # NOTICED forgets the windows that have reset
@@ -215,6 +297,11 @@ arm() {
     return 0
   fi
   S=$DIR/$SID
+  local prev_m5=0 prev_m7=0 prev_noticed=- prev_cron=- prev_cron_at=0 _b _i _a _s _g _w _ar _la
+  if [[ -r $S ]]; then
+    read -r prev_m5 prev_m7 _b _i _a _s _g _w _ar prev_noticed prev_cron prev_cron_at _la < "$S" || true
+    : "${prev_cron:=-}" "${prev_cron_at:=0}"
+  fi
   M5=87 M7=97 BEAT=47 IDLE=7
   local t k v pos=0 off=0 bad=
   shopt -s nocasematch
@@ -238,8 +325,12 @@ arm() {
   shopt -u nocasematch
   if (( off )); then
     rm -f "$S"
-    log "arm: off"
-    echo "quotabeat is off for this session: no stop at a mark, no heartbeat."
+    local cancel=
+    if desktop_cron_on && [[ $prev_cron != - ]]; then
+      cancel=" Cancel Desktop shield cron $prev_cron with CronDelete."
+    fi
+    log "arm: off${prev_cron:+ (cron $prev_cron)}"
+    echo "quotabeat is off for this session: no stop at a mark, no heartbeat.$cancel"
     return 0
   fi
   (( M5 > 100 )) && M5=100
@@ -257,22 +348,40 @@ arm() {
   done
   now
   # Re-arming after a reload preserves any still-active pause notice unless that mark was raised or turned off.
-  local prev_m5=0 prev_m7=0 prev_noticed=- keep=- resume_wake=0 e n r _b _i _a _s _g _w _ar
-  if [[ -r $S ]] && read -r prev_m5 prev_m7 _b _i _a _s _g _w _ar prev_noticed < "$S"; then
-    for e in ${prev_noticed//,/ }; do
-      [[ $e == *@* ]] || continue
-      n=${e%%@*} r=${e#*@} r=${r%%:*}
-      [[ $r =~ ^[0-9]+$ ]] && (( r > NOW )) || continue
-      case $n in
-        five_hour) [[ $prev_m5 =~ ^[0-9]+$ ]] && (( M5 > 0 && M5 <= prev_m5 )) || continue ;;
-        seven_day) [[ $prev_m7 =~ ^[0-9]+$ ]] && (( M7 > 0 && M7 <= prev_m7 )) || continue ;;
-        *) continue ;;
-      esac
-      keep+=",$e"
-      (( r > resume_wake )) && resume_wake=$r
-    done
+  local keep=- resume_wake=0 e n r
+  for e in ${prev_noticed//,/ }; do
+    [[ $e == *@* ]] || continue
+    n=${e%%@*} r=${e#*@} r=${r%%:*}
+    [[ $r =~ ^[0-9]+$ ]] && (( r > NOW )) || continue
+    case $n in
+      five_hour) [[ $prev_m5 =~ ^[0-9]+$ ]] && (( M5 > 0 && M5 <= prev_m5 )) || continue ;;
+      seven_day) [[ $prev_m7 =~ ^[0-9]+$ ]] && (( M7 > 0 && M7 <= prev_m7 )) || continue ;;
+      *) continue ;;
+    esac
+    keep+=",$e"
+    (( r > resume_wake )) && resume_wake=$r
+  done
+  CRON_ID=$prev_cron CRON_AT=$prev_cron_at
+  local shield_note=
+  if desktop_cron_on; then
+    local del_old=
+    [[ $prev_cron != - ]] && del_old=" Then cancel old cron $prev_cron with CronDelete."
+    if (( resume_wake )); then
+      cron_expr $(( resume_wake + U ))
+      CRON_AT=$CRON_EPOCH
+      local p_txt="[quotabeat-cron] The paused quota window has reset: go on with the paused work."
+      (( CRON_CAPPED )) && p_txt="[quotabeat-cron] Weekly pause checkpoint: check usage and reschedule wake-up if not yet reset."
+      shield_note=" Desktop shield: call CronCreate (load via ToolSearch if deferred) with cron \"$CRON_EXPR\", recurring: false, durable: false, prompt: \"$p_txt\".$del_old"
+    elif (( IDLE > 0 && BEAT > 0 )); then
+      cron_expr $(( NOW + IDLE * BEAT * U + 2 * U ))
+      CRON_AT=$CRON_EPOCH
+      shield_note=" Desktop shield: call CronCreate (load via ToolSearch if deferred) with cron \"$CRON_EXPR\", recurring: false, durable: false, prompt: \"[quotabeat-cron] shield check\".$del_old"
+    elif [[ $prev_cron != - ]]; then
+      CRON_AT=0
+      shield_note=" Cancel old Desktop shield cron $prev_cron with CronDelete."
+    fi
   fi
-  ACTIVE=1 SINCE=0 GEN=0 WAKE=0 ARMED=$NOW NOTICED=$keep
+  ACTIVE=1 SINCE=0 GEN=0 WAKE=0 ARMED=$NOW NOTICED=$keep LAST_ACT=$NOW
   save_state
   if (( resume_wake )); then
     clock $(( resume_wake + U ))
@@ -297,16 +406,22 @@ arm() {
   fi
   local rw=
   (( resume_wake )) && rw=" (resume wake $(( resume_wake + U )))"
-  log "arm: $M5 $M7 $BEAT $IDLE | $usage$rw"
-  echo "quotabeat on: $stop; $beat. $usage$note${bad:+ Ignored:$bad.}"
+  log "arm: $M5 $M7 $BEAT $IDLE | $usage$rw${shield_note:+ | shield}"
+  echo "quotabeat on: $stop; $beat. $usage$note$shield_note${bad:+ Ignored:$bad.}"
 }
 
 # --- hooks
 
 post() {  # PostToolUse, in the background: the notice at a mark
   load_state || return 0
-  local msg= changed=0 h n p m r l key until=0
-  (( ACTIVE > 0 )) || ACTIVE=1 changed=1  # a tool ran: a real turn
+  local msg= changed=0 h n p m r l key until=0 tool= pause_names=
+  [[ $IN =~ \"tool_name\":\"([^\"]+)\" ]] && tool=${BASH_REMATCH[1]}
+  # During a shield-renewal turn (ACTIVE < 0), CronCreate/CronDelete/ToolSearch must not reset the idle anchor SINCE.
+  if (( ACTIVE < 0 )) && [[ $tool == CronCreate || $tool == CronDelete || $tool == ToolSearch ]]; then
+    :
+  else
+    (( ACTIVE > 0 )) || ACTIVE=1 changed=1  # a tool ran: a real turn
+  fi
   now
   if ! read_usage && (( NOW - ARMED >= 2 * U )) && [[ $NOTICED != *,blind* ]]; then
     NOTICED+=,blind changed=1
@@ -319,6 +434,7 @@ post() {  # PostToolUse, in the background: the notice at a mark
     [[ ,$NOTICED, == *",$key,"* ]] && continue
     NOTICED+=,$key changed=1
     name "$n"
+    [[ " $pause_names " == *" $NAME "* ]] || pause_names+="${pause_names:+ and }$NAME"
     (( r > until )) && until=$r
     if (( l == 1 )); then
       msg+="${msg:+ }The $NAME usage is $p%, at its $m% mark."
@@ -329,6 +445,18 @@ post() {  # PostToolUse, in the background: the notice at a mark
   if (( until )); then
     clock $(( until + U ))
     msg+=" Finish or checkpoint the step at hand, note what comes next, and end the turn without waiting yourself: the session wakes by itself at $CLOCK, after the reset."
+    if desktop_cron_on; then
+      cron_expr $(( until + U ))
+      CRON_AT=$CRON_EPOCH changed=1
+      local p_txt="[quotabeat-cron] The $pause_names window has reset: go on with the paused work."
+      (( CRON_CAPPED )) && p_txt="[quotabeat-cron] Weekly pause checkpoint: check usage and reschedule wake-up if not yet reset."
+      msg+=" Before ending the turn, schedule (unless already scheduled for this reset) CronCreate (load via ToolSearch if deferred) with cron \"$CRON_EXPR\", recurring: false, durable: false, prompt: \"$p_txt\""
+      if [[ $CRON_ID != - ]]; then
+        msg+=" and cancel old shield cron $CRON_ID with CronDelete."
+      else
+        msg+="."
+      fi
+    fi
     if (( BEAT )); then
       local need=$(( (until + U - NOW - WARM + BEAT * U - 1) / (BEAT * U) ))
       if (( need * CACHE_READ >= CACHE_WRITE - CACHE_READ )); then
@@ -347,17 +475,59 @@ post() {  # PostToolUse, in the background: the notice at a mark
   return 0
 }
 
+wait_loop() {  # shared timer loop: $1=t (turn end), $2=wake (0 if idle), $3=next, $4=names, $5=wake_target (fallback or wake)
+  local t=$1 wake=$2 next=$3 names=$4 wake_target=$5
+  while :; do
+    # A minute at most per sleep, then look at the clock (sleep may not count machine sleep) and our own turn.
+    while now; (( NOW < next )); do
+      sleep $(( next - NOW < U ? next - NOW : U ))
+      load_state || { log "disarmed"; return 0; }
+      [[ $GEN == "$$" ]] || { log "gave way"; return 0; }  # a newer turn's timer, or the user/cron woke
+    done
+    load_state || { log "disarmed"; return 0; }
+    [[ $GEN == "$$" ]] || { log "gave way"; return 0; }
+    if (( wake && next == wake_target )); then
+      printf 'The %s window has reset: go on with the paused work.\n' "$names" >&3 || { log "parent gone"; return 0; }
+      ACTIVE=1 WAKE=0 CRON_ID=- CRON_AT=0
+      prune
+      save_state
+      log "wake-up"
+      return 2
+    fi
+    if (( NOW - t <= WARM )); then
+      echo 'heartbeat: reply with exactly . and nothing else.' >&3 || { log "parent gone"; return 0; }
+      ACTIVE=-1
+      save_state
+      log "heartbeat"
+      return 2
+    fi
+    # The machine slept past the time the cache is surely warm: a heartbeat now might only pay to write it again.
+    log "cache may be cold"
+    (( wake )) || return 0
+    next=$wake_target
+  done
+}
+
 stop() {  # Stop, in the background: the timer
   load_state || return 0
   (( ACTIVE < 0 )) && { ACTIVE=0; save_state; }
   now
-  local t=$NOW s0="$M5:$M7:$BEAT:$IDLE:$SINCE:$GEN:$WAKE:$ARMED" h e n r l told=0 wake=0 next=0 need k names=
+  local t=$NOW s0="$M5:$M7:$BEAT:$IDLE:$SINCE:$GEN:$WAKE:$ARMED" h e n r l told=0 wake=0 next=0 wake_target=0 need k names=
   sleep 2  # the turn's last tool's PostToolUse lands first
   load_state || return 0
   [[ "$M5:$M7:$BEAT:$IDLE:$SINCE:$GEN:$WAKE:$ARMED" == "$s0" ]] || { log "gave way"; return 0; }
   now
   (( ACTIVE > 0 )) && SINCE=$t  # a real turn ended: the heartbeats after a stop count from here
   ACTIVE=0
+  LAST_ACT=$t
+  parse_qb_crons
+  if [[ -n $FOUND_WAKE_CRON ]]; then
+    CRON_ID=$FOUND_WAKE_CRON
+  elif [[ -n $FOUND_SHIELD_CRON ]]; then
+    CRON_ID=$FOUND_SHIELD_CRON
+  elif (( HAS_CRONS_FIELD )); then
+    CRON_ID=- CRON_AT=0
+  fi
   read_usage
   over
   prune
@@ -384,10 +554,16 @@ stop() {  # Stop, in the background: the timer
       n=${h%%:*} r=${h#*:*:*:} l=${r#*:} r=${r%%:*}
       [[ ,$NOTICED, == *",$n@$r:$l,"* ]] || NOTICED+=,$n@$r:$l
     done
-    # Told to stop at a mark: wake a minute after the reset (the later one, with two windows at their marks). Bridging
-    # the pause takes a heartbeat before each stretch without a cache read outgrows WARM; worth it only if they cost
-    # less than writing the cache again when the session wakes cold. Then all of them, else none.
-    wake=$(( wake + U )) next=$wake
+    # Told to stop at a mark: wake a minute after the reset (the later one, with two windows at their marks). When a
+    # verified [quotabeat-cron] wake job is active in session_crons, it fires on time and Stop waits at wake+3m as a
+    # deduplicated safety net; otherwise Stop wakes at wake directly.
+    wake=$(( wake + U ))
+    wake_target=$wake
+    if [[ -n $FOUND_WAKE_CRON ]]; then
+      wake_target=$(( wake + 3 * U ))
+      (( CRON_AT > wake && CRON_AT + 2 * U > wake_target )) && wake_target=$(( CRON_AT + 2 * U ))
+    fi
+    next=$wake_target
     if (( BEAT )); then
       need=$(( (wake - t - WARM + BEAT * U - 1) / (BEAT * U) ))  # rounded up; 0 or less: the cache outlasts the pause
       (( need > 0 && need * CACHE_READ < CACHE_WRITE - CACHE_READ )) && next=$(( t + BEAT * U ))
@@ -402,57 +578,199 @@ stop() {  # Stop, in the background: the timer
   WAKE=$wake GEN=0
   (( next )) && GEN=$$
   save_state
-  log "stop: since $SINCE, wake $wake, next $next"
+  log "stop: since $SINCE, wake $wake, target $wake_target, next $next, cron $CRON_ID"
   (( next )) || return 0
-  while :; do
-    # A minute at most per sleep, then look at the clock (sleep may not count machine sleep) and our own turn.
-    while now; (( NOW < next )); do
-      sleep $(( next - NOW < U ? next - NOW : U ))
-      load_state || { log "disarmed"; return 0; }
-      [[ $GEN == "$$" ]] || { log "gave way"; return 0; }  # a newer turn's timer, or the user wrote
+  wait_loop "$t" "$wake" "$next" "$names" "$wake_target"
+}
+
+stop_failure() {  # StopFailure (matcher: rate_limit), in the background: rescue unexpected 429s without heartbeats
+  load_state || return 0
+  now
+  read_usage
+  prune
+  local w n p r wake=0 names= e
+  for w in "${WIN[@]}"; do
+    n=${w%%:*} r=${w##*:} p=${w#*:} p=${p%%:*}
+    (( r > NOW )) || continue
+    case $n in five_hour) (( M5 > 0 )) || continue ;; seven_day) (( M7 > 0 )) || continue ;; *) continue ;; esac
+    # On a 429, pick any window at/above its mark or near 100%
+    if (( p >= 95 )) || [[ $n == five_hour && $p -ge $M5 ]] || [[ $n == seven_day && $p -ge $M7 ]]; then
+      (( r > wake )) && wake=$r
+      name "$n"
+      [[ " $names " == *" $NAME "* ]] || names+="${names:+ and }$NAME"
+      [[ ,$NOTICED, == *",$n@$r:"* ]] || NOTICED+=,$n@$r:2
+    fi
+  done
+  if (( wake == 0 )); then
+    for e in ${NOTICED//,/ }; do
+      [[ $e == *@* ]] || continue
+      n=${e%%@*} r=${e#*@} r=${r%%:*}
+      [[ $r =~ ^[0-9]+$ ]] && (( r > NOW )) || continue
+      (( r > wake )) && wake=$r
+      name "$n"
+      [[ " $names " == *" $NAME "* ]] || names+="${names:+ and }$NAME"
     done
-    load_state || { log "disarmed"; return 0; }
-    [[ $GEN == "$$" ]] || { log "gave way"; return 0; }
-    if (( next == wake )); then
-      printf 'The %s window has reset: go on with the paused work.\n' "$names" >&3 || { log "parent gone"; return 0; }
-      ACTIVE=1 WAKE=0
+  fi
+  (( wake > 0 )) || { log "stop_failure: no future reset found"; return 0; }
+  wake=$(( wake + U ))
+  ACTIVE=0 LAST_ACT=$NOW WAKE=$wake GEN=$$
+  save_state
+  log "stop_failure: rate_limit rescue wake $wake (cron $CRON_ID)"
+  wait_loop "$NOW" "$wake" "$wake" "${names:-quota}" "$wake"
+}
+
+user_prompt() {  # UserPromptSubmit (synchronous): handle [quotabeat-cron] firings & let timers yield on user input
+  local is_qb_cron=0
+  [[ $IN == *'"prompt":"[quotabeat-cron]'* ]] && is_qb_cron=1
+  if (( ! is_qb_cron )); then
+    # Normal human prompt, or Desktop handing an asyncRewake heartbeat over as a prompt (ACTIVE < 0).
+    if load_state; then
+      if (( ACTIVE < 0 )); then ACTIVE=0; else ACTIVE=1 GEN=-$$; fi
+      save_state
+    fi
+    return 0
+  fi
+  # A [quotabeat-cron] job fired.
+  if ! load_state; then
+    log "cron: disarmed (0-token block)"
+    ups_block "quotabeat is off; ignoring stale cron."
+    return 0
+  fi
+  now
+  if [[ $IN == *'[quotabeat-cron] shield check'* ]]; then
+    # Idle shield check: decide locally whether to block (0 tokens), resume, or renew.
+    if (( WAKE > 0 && NOW >= WAKE )); then
+      ACTIVE=1 WAKE=0 CRON_ID=- CRON_AT=0 GEN=-$$
       prune
       save_state
-      log "wake-up"
-      return 2
+      log "shield: pause reset reached, resuming"
+      ups_context "The paused quota window has reset: go on with the paused work."
+      return 0
     fi
-    if (( NOW - t <= WARM )); then
-      echo 'heartbeat: reply with exactly . and nothing else.' >&3 || { log "parent gone"; return 0; }
-      ACTIVE=-1
+    if (( WAKE > NOW )); then
+      if (( CRON_AT >= WAKE )); then
+        log "shield: superseded by wake cron $CRON_AT (0-token block)"
+        ups_block "quotabeat: pause wake cron already scheduled."
+        return 0
+      fi
+      # Pause active without a wake cron covering it (e.g. sudden 429 or missed upgrade). If already at 100%, don't 429.
+      if read_usage; then
+        local w n p r blocked_100=0
+        for w in "${WIN[@]}"; do
+          n=${w%%:*} r=${w##*:} p=${w#*:} p=${p%%:*}
+          (( r > NOW && p >= 100 )) && blocked_100=1
+        done
+        if (( blocked_100 )); then
+          log "shield: quota at 100% during pause (0-token block)"
+          ups_block "quotabeat: quota at 100%, waiting for reset."
+          return 0
+        fi
+      fi
+      cron_expr "$WAKE"
+      ACTIVE=-1 CRON_ID=- CRON_AT=$CRON_EPOCH GEN=-$$
       save_state
-      log "heartbeat"
-      return 2
+      local p_txt="[quotabeat-cron] The paused quota window has reset: go on with the paused work."
+      (( CRON_CAPPED )) && p_txt="[quotabeat-cron] Weekly pause checkpoint: check usage and reschedule wake-up if not yet reset."
+      log "shield: upgrade to pause cron $CRON_EPOCH ($CRON_EXPR)"
+      ups_context "quotabeat pause shield: call CronCreate (recurring: false, durable: false) with cron \"$CRON_EXPR\" and prompt \"$p_txt\", then reply with exactly . and nothing else."
+      return 0
     fi
-    # The machine slept past the time the cache is surely warm: a heartbeat now might only pay to write it again.
-    log "cache may be cold"
-    (( wake )) || return 0
-    next=$wake
-  done
+    local anchor=$(( SINCE > 0 ? SINCE : ARMED ))
+    local idle_end=$(( anchor + IDLE * BEAT * U ))
+    if (( IDLE == 0 || BEAT == 0 || NOW >= idle_end )); then
+      CRON_ID=- CRON_AT=0
+      save_state
+      log "shield: idle window complete (0-token block)"
+      ups_block "quotabeat: idle window complete."
+      return 0
+    fi
+    if (( LAST_ACT > 0 && NOW - LAST_ACT > WARM )); then
+      CRON_ID=- CRON_AT=0
+      save_state
+      log "shield: cache may be cold (0-token block)"
+      ups_block "quotabeat: prompt cache may be cold after sleep."
+      return 0
+    fi
+    cron_expr $(( idle_end + 2 * U ))
+    ACTIVE=-1 CRON_ID=- CRON_AT=$CRON_EPOCH GEN=-$$
+    save_state
+    log "shield: renew until $CRON_EPOCH ($CRON_EXPR)"
+    ups_context "quotabeat shield renewal (also refreshes prompt cache): call CronCreate (recurring: false, durable: false) with cron \"$CRON_EXPR\" and prompt \"[quotabeat-cron] shield check\", then reply with exactly . and nothing else."
+    return 0
+  fi
+
+  if [[ $IN == *'[quotabeat-cron] Weekly pause checkpoint'* ]]; then
+    read_usage
+    over
+    prune
+    local h e n r rem_wake=0
+    for h in "${HITS[@]}"; do
+      r=${h#*:*:*:} r=${r%%:*}
+      (( r > rem_wake )) && rem_wake=$r
+    done
+    for e in ${NOTICED//,/ }; do
+      [[ $e == *@* ]] || continue
+      r=${e#*@} r=${r%%:*}
+      [[ $r =~ ^[0-9]+$ ]] && (( r > NOW && r > rem_wake )) && rem_wake=$r
+    done
+    if (( rem_wake > NOW )); then
+      cron_expr $(( rem_wake + U ))
+      ACTIVE=-1 WAKE=$(( rem_wake + U )) CRON_ID=- CRON_AT=$CRON_EPOCH GEN=-$$
+      save_state
+      local p_txt="[quotabeat-cron] The weekly window has reset: go on with the paused work."
+      (( CRON_CAPPED )) && p_txt="[quotabeat-cron] Weekly pause checkpoint: check usage and reschedule wake-up if not yet reset."
+      log "checkpoint: still waiting, next cron $CRON_EPOCH ($CRON_EXPR)"
+      ups_context "quotabeat pause checkpoint: still waiting for reset. Call CronCreate (recurring: false, durable: false) with cron \"$CRON_EXPR\" and prompt \"$p_txt\", then reply with exactly . and nothing else."
+      return 0
+    fi
+    # Already reset: fall through to wake-up handling below
+  fi
+
+  # Pause reset wake-up cron fired.
+  if (( WAKE == 0 )) && [[ $NOTICED != *@* ]]; then
+    CRON_ID=- CRON_AT=0
+    save_state
+    log "wake-cron: already resumed (0-token block)"
+    ups_block "quotabeat: pause already cleared."
+    return 0
+  fi
+  ACTIVE=1 WAKE=0 CRON_ID=- CRON_AT=0 GEN=-$$
+  prune
+  save_state
+  log "wake-up (cron)"
+  if desktop_cron_on && (( IDLE > 0 && BEAT > 0 )); then
+    cron_expr $(( NOW + IDLE * BEAT * U + 2 * U ))
+    CRON_AT=$CRON_EPOCH
+    save_state
+    ups_context "The paused window has reset: go on with the paused work. Also schedule a fresh Desktop shield via CronCreate (cron: \"$CRON_EXPR\", recurring: false, durable: false, prompt: \"[quotabeat-cron] shield check\") so the session stays protected after this work."
+  fi
+  return 0
 }
 
 hook() {
   trap '' PIPE  # if the parent Claude process was recycled, writing to fd 3 fails cleanly instead of leaving stale state
   exec 3>&2 2> /dev/null  # on exit 2 Claude reads stderr: only the note goes there (fd 3), never a stray error
-  IFS= read -r -d '' -n 16384 IN  # the fields used come first; a tool's output can run long
-  (( ${#IN} >= 16384 )) && cat > /dev/null
+  IFS= read -r -d '' -n 4096 IN  # session_id, hook_event_name, tool_name come first
   [[ $IN =~ \"session_id\":\"([^\"]+)\" ]] || return 0
   SID=${BASH_REMATCH[1]}
   [[ $IN =~ \"hook_event_name\":\"([A-Za-z]+)\" ]] || return 0
   local event=${BASH_REMATCH[1]}
+  if (( ${#IN} >= 4096 )); then
+    case $event in
+      Stop|UserPromptSubmit|StopFailure)
+        local rest=
+        IFS= read -r -d '' rest
+        IN+=$rest ;;
+      *)
+        cat > /dev/null ;;
+    esac
+  fi
   [[ $event == PostToolUse ]] || log "$event"
   case $event in
     PostToolUse) post ;;
     Stop) stop ;;
-    UserPromptSubmit)  # in the desktop app a heartbeat's own wake-up comes this way too: that one is no real turn
-      if load_state; then
-        if (( ACTIVE < 0 )); then ACTIVE=0; else ACTIVE=1 GEN=-$$; fi
-        save_state
-      fi ;;
+    StopFailure) stop_failure ;;
+    UserPromptSubmit) user_prompt ;;
     SessionEnd) rm -f "$DIR/$SID" ;;
   esac
 }
