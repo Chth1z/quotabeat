@@ -54,7 +54,7 @@ That line is quotabeat's state for this session. Its hooks do the rest: there is
 
 ## When invoked
 
-- If the line above includes a `Desktop shield:` or `Cancel ... CronDelete` instruction, run the requested `CronCreate` /
+- If the line above includes a `Desktop shield:` or `Desktop cleanup:` instruction, run the requested `CronCreate` /
   `CronDelete` call(s) (load via `ToolSearch` if deferred), then reply with the status in one line (omit the cron
   mechanics from your reply).
 - Otherwise, answer the user's `/quotabeat` with that line, in one line, and call no tools.
@@ -76,7 +76,9 @@ A reminder starting with `[quotabeat]` or `[quotabeat-cron]` comes from quotabea
   the cache, which is the whole point, and every token you add is read again by every later request. If a task of
   yours is mid-flight, carry on with it instead.
 - **`[quotabeat-cron] shield check`** / **`[quotabeat-cron] Weekly pause checkpoint…`**: follow the `UserPromptSubmit`
-  context instruction (run the requested `CronCreate` call), then reply with exactly `.` and nothing else.
+  context instruction — if it asks to schedule a `CronCreate` (renewal or checkpoint), run that call (load via
+  `ToolSearch` if deferred) and reply with exactly `.` and nothing else; if it says a paused window has reset, go on
+  with the paused work instead.
 - **"… has reset …"**: go on with the paused work (and run any fresh Desktop shield `CronCreate` requested in context).
 - **"No usage reading …"**: tell the user in one line; quotabeat can't stop the session at a mark until the readings
   come.

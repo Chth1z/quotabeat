@@ -59,8 +59,8 @@
 
 ```text
 /quotabeat              启用：5 小时 87%、一周 97%，每 47 分钟一次心跳，停下后跳 7 次（Desktop 自动开启托管护盾）
-/quotabeat 85 95        自定义两条停手线（也可以写 5h=85 week=95）
-/quotabeat week=off     只看 5 小时窗口（5h=off 同理）
+/quotabeat 85 95        自定义两条停手线（也支持 5h=85 week=95、7d=95、weekly=95 或位置参数 85 off）
+/quotabeat week=off     只看 5 小时窗口（5h=off、off 95 同理）
 /quotabeat beat=30      心跳间隔，5 到 53 分钟（beat=off 关闭心跳）
 /quotabeat idle=3       平时停下后跳几次（idle=0 只在停线等重置时心跳与挂盾）
 /quotabeat stop         在当前会话里关掉（Desktop 同步取消护盾 cron 立即释放持仓）
@@ -82,7 +82,7 @@
 - **CLI 终端会话**：写入 `~/.claude/debug/<session-id>.txt`，每个响应一行。
 - **桌面 App 会话**：写入 `~/.claude/debug/sdk-*.txt`，每个响应头一行（同一响应内各行顺序可能打乱）。桌面端会优先扫描 `sdk-*.txt`（跳过数 MB 且不含响应头的 `<session-id>.txt`），提速约 2 倍。
 
-`quotabeat` 先扫日志尾部 128 KB，若被突发日志（如会话重载时的大量 `count_tokens` 响应）冲远，则在同一文件内分级扩大回溯窗口（1 MB → 4 MB → 全文），每个字段取最后出现的值、不怕乱序，同时自动丢弃所有窗口均已过期超过 1 小时的陈旧旧日志（避免把陈旧读数误报成 `0%`）。终端会话只读自己的日志；桌面会话通过环境变量 `CLAUDE_CODE_ORGANIZATION_UUID` 校验组织 ID，只认同一账号的响应，即使终端和桌面同时登录不同账号也绝不串台。
+`quotabeat` 先扫日志尾部 128 KB（截断时自动跳过开头半截响应，避免单窗口漏读），同时兼容 2xx 的 `response start {` 与 429 等非 2xx 的 `response error (...) {`；若被突发日志（如会话重载时的大量 `count_tokens` 响应）冲远，则在同一文件内分级扩大回溯窗口（1 MB → 4 MB → 全文），每个字段取最后出现的值、不怕乱序，并自动丢弃所有窗口均已过期超过 1 小时的陈旧旧日志（避免把陈旧读数误报成 `0%`）。终端会话只读自己的日志；桌面会话通过环境变量 `CLAUDE_CODE_ORGANIZATION_UUID` 校验组织 ID，只认同一账号的响应，即使终端和桌面同时登录不同账号也绝不串台。
 
 ### 2. 五个钩子怎么配合
 
@@ -110,18 +110,18 @@
   find ~/.claude/debug -name '*.txt' -mtime +1 -delete
   ```
 
-- **桌面 App 兼容性**：桌面版里这些调试行从内置 Claude Code 子进程的 stdout 流出，App 会自动把非 JSON 行归入日志并照常工作（内置 Claude Code `2.1.309`–`2.1.330`、Claude Desktop `6.28899.6.0` 验证）。
+- **桌面 App 兼容性**：桌面版里这些调试行从内置 Claude Code 子进程的 stdout 流出，App 会自动把非 JSON 行归入日志并照常工作（已验证 Claude Code CLI `2.1.337`、内置 `2.1.309`–`2.1.330` 与 Claude Desktop `6.28899.6.0` / `18.35363.2.0`）。
 
 ## 限制与注意事项
 
 - **客户端进程完全重启后需重新启用**：Skill 钩子与会话内单次 cron 随 Claude Code 进程注册；如果整个终端/Desktop App 被彻底退出或崩溃重启，或用 `--resume` 打开历史会话，需再跑一次 `/quotabeat` 重新挂钩（未过期的停线等待会自动保留并在 Desktop 下补建唤醒护盾）。
-- **`auto` 权限模式说明**：Claude Code `2.1.330` 在 `default` / `acceptEdits` / `plan` / `bypassPermissions` 模式下对 `CronCreate` 直接放行；唯独 `auto` 模式会经过自动安全分类器审核。由于托管模式在 `/quotabeat` 启动当下即建盾，若分类器需要确认会在启动时立刻提示（不会拖到半夜暂停时卡住）；即便环境禁用了计划任务（`CLAUDE_CODE_DISABLE_CRON=1` 或组织策略关闭），`Stop` 钩子也会自动降级为原定时唤醒路径。
+- **`auto` 权限模式说明**：Claude Code `2.1.330`–`2.1.337` 在 `default` / `acceptEdits` / `plan` / `bypassPermissions` 模式下对 `CronCreate` 直接放行；唯独 `auto` 模式会经过自动安全分类器审核。由于托管模式在 `/quotabeat` 启动当下即建盾，若分类器需要确认会在启动时立刻提示（不会拖到半夜暂停时卡住）；即便环境禁用了计划任务（`CLAUDE_CODE_DISABLE_CRON=1` 或组织策略关闭），`Stop` 钩子也会自动降级为原定时唤醒路径。
 - **只管 5 小时和一周两个主窗口**：不跟踪额外按量计费（Extra Usage）池。
 - **5 分钟短缓存自动停跳**：非订阅账号或掉入按量计费（Overage）时，提示缓存 TTL 只有 5 分钟，心跳留不住它，`quotabeat` 会在首次检测到 `ephemeral_5m` 写入时自动关掉心跳并告知你。
 
 ## 测试与排错
 
-运行完整回归测试套件（113 项断言，覆盖 CLI 与 Desktop 托管护盾全生命周期、`>16 KB` `session_crons` 解析、0-token 拦截与 `StopFailure` 429 兜底，通过 `QUOTABEAT_UNIT=1` 将 1 分钟压缩为 1 秒）：
+运行完整回归测试套件（145 项断言，覆盖 CLI 与 Desktop 托管护盾全生命周期、多窗口与夏令时回拨防提前唤醒、竞争态与 `>16 KB` `session_crons` 解析、429 响应错误解析、0-token 拦截与 `StopFailure` 兜底，通过 `QUOTABEAT_UNIT=1` 将 1 分钟压缩为 1 秒）：
 
 ```bash
 bash tests/run.sh
